@@ -1,0 +1,264 @@
+diff --git a/src/core/supplicant/nm-supplicant-interface.c b/src/core/supplicant/nm-supplicant-interface.c
+index 4476c70..a950cba 100644
+--- a/src/core/supplicant/nm-supplicant-interface.c
++++ b/src/core/supplicant/nm-supplicant-interface.c
+@@ -3287,6 +3287,10 @@ _signal_handle(NMSupplicantInterface *self,
+                     _LOGW("P2P: GroupStarted on existing interface");
+                     iface = g_object_ref(self);
+                 } else {
++                    /* Disposing an unclaimed group would remove it from wpa_supplicant. */
++                    if (!g_signal_has_handler_pending(self, signals[GROUP_STARTED], 0, FALSE))
++                        return;
++
+                     iface =
+                         nm_supplicant_manager_create_interface_from_path(priv->supplicant_manager,
+                                                                          iface_path);
+diff --git a/src/core/supplicant/tests/meson.build b/src/core/supplicant/tests/meson.build
+index 88832a9..a3eb908 100644
+--- a/src/core/supplicant/tests/meson.build
++++ b/src/core/supplicant/tests/meson.build
+@@ -1,17 +1,17 @@
+ # SPDX-License-Identifier: LGPL-2.1-or-later
+ 
+-test_unit = 'test-supplicant-config'
++foreach test_unit : ['test-supplicant-config', 'test-supplicant-p2p']
++  exe = executable(
++    test_unit,
++    test_unit + '.c',
++    dependencies: libNetworkManagerTest_dep,
++    c_args: test_c_flags,
++  )
+ 
+-exe = executable(
+-  test_unit,
+-  test_unit + '.c',
+-  dependencies: libNetworkManagerTest_dep,
+-  c_args: test_c_flags,
+-)
+-
+-test(
+-  'supplicant/' + test_unit,
+-  test_script,
+-  args: test_args + [exe.full_path()],
+-  timeout: default_test_timeout,
+-)
++  test(
++    'supplicant/' + test_unit,
++    test_script,
++    args: test_args + [exe.full_path()],
++    timeout: default_test_timeout,
++  )
++endforeach
+diff --git a/src/core/supplicant/tests/test-supplicant-p2p.c b/src/core/supplicant/tests/test-supplicant-p2p.c
+new file mode 100644
+index 0000000..714ae85
+--- /dev/null
++++ b/src/core/supplicant/tests/test-supplicant-p2p.c
+@@ -0,0 +1,207 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++
++#include "src/core/nm-default-daemon.h"
++
++#include "nm-dbus-manager.h"
++#include "supplicant/nm-supplicant-interface.h"
++#include "supplicant/nm-supplicant-manager.h"
++
++#include "nm-test-utils-core.h"
++
++#define MGMT     NM_WPAS_DBUS_PATH "/Interfaces/0"
++#define CLAIMED  NM_WPAS_DBUS_PATH "/Interfaces/1"
++#define EXTERNAL NM_WPAS_DBUS_PATH "/Interfaces/2"
++
++static const char xml[] =
++    "<node>"
++    "<interface name='" NM_WPAS_DBUS_INTERFACE "'>"
++    "<property name='Capabilities' type='as' access='read'/>"
++    "<method name='RemoveInterface'><arg type='o' direction='in'/></method>"
++    "</interface>"
++    "<interface name='" NM_WPAS_DBUS_IFACE_INTERFACE "'>"
++    "<property name='State' type='s' access='read'/>"
++    "</interface>"
++    "<interface name='" NM_WPAS_DBUS_IFACE_INTERFACE_P2P_DEVICE "'/>"
++    "</node>";
++
++static GVariant *
++get_property(GDBusConnection *connection,
++             const char      *sender,
++             const char      *path,
++             const char      *interface,
++             const char      *property,
++             GError         **error,
++             gpointer         user_data)
++{
++    if (nm_streq(property, "Capabilities"))
++        return g_variant_new_strv((const char *[]) {"p2p", NULL}, -1);
++    g_assert_cmpstr(property, ==, "State");
++    return g_variant_new_string("disconnected");
++}
++
++static void
++method_call(GDBusConnection       *connection,
++            const char            *sender,
++            const char            *path,
++            const char            *interface,
++            const char            *method,
++            GVariant              *parameters,
++            GDBusMethodInvocation *invocation,
++            gpointer               user_data)
++{
++    guint      *removed = user_data;
++    const char *target;
++
++    g_assert_cmpstr(method, ==, "RemoveInterface");
++    g_variant_get(parameters, "(&o)", &target);
++    g_assert_cmpstr(target, !=, EXTERNAL);
++    g_assert_cmpstr(target, ==, (*removed == 0 ? CLAIMED : MGMT));
++    (*removed)++;
++    g_dbus_method_invocation_return_value(invocation, NULL);
++}
++
++static void
++emit_group(GDBusConnection *bus, const char *signal, const char *path)
++{
++    gs_free_error GError *error = NULL;
++
++    g_dbus_connection_emit_signal(bus,
++                                  NULL,
++                                  MGMT,
++                                  NM_WPAS_DBUS_IFACE_INTERFACE_P2P_DEVICE,
++                                  signal,
++                                  g_variant_new_parsed("({'interface_object': <%o>, "
++                                                       "'group_object': <%o>},)",
++                                                       path,
++                                                       NM_WPAS_DBUS_PATH "/Groups/0"),
++                                  &error);
++    g_assert_no_error(error);
++}
++
++static void
++group_started(NMSupplicantInterface *iface,
++              NMSupplicantInterface *group,
++              NMSupplicantInterface **claimed)
++{
++    g_assert_null(*claimed);
++    *claimed = g_object_ref(group);
++}
++
++static void
++group_finished(NMSupplicantInterface *iface, const char *path, gboolean *finished)
++{
++    g_assert_cmpstr(path, ==, EXTERNAL);
++    *finished = TRUE;
++}
++
++static void
++test_group_lifetime(void)
++{
++    static const GDBusInterfaceVTable vtable = {
++        .method_call  = method_call,
++        .get_property = get_property,
++    };
++    const char *const paths[] = {MGMT, CLAIMED, EXTERNAL};
++    gs_free_error GError *error = NULL;
++    gs_unref_variant GVariant *reply = NULL;
++    GTestDBus             *bus;
++    GDBusConnection       *mock;
++    GDBusNodeInfo         *info;
++    NMSupplicantManager   *manager;
++    NMSupplicantInterface *mgmt;
++    NMSupplicantInterface *claimed = NULL;
++    gboolean               finished = FALSE;
++    guint                  removed = 0;
++    gulong                 handler;
++    guint                  i;
++
++    bus = g_test_dbus_new(G_TEST_DBUS_NONE);
++    g_test_dbus_up(bus);
++    g_assert_true(g_setenv("DBUS_SYSTEM_BUS_ADDRESS", g_test_dbus_get_bus_address(bus), TRUE));
++    mock = g_dbus_connection_new_for_address_sync(g_test_dbus_get_bus_address(bus),
++                                                  G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT
++                                                      | G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION,
++                                                  NULL,
++                                                  NULL,
++                                                  &error);
++    g_assert_no_error(error);
++    g_assert_true(nm_dbus_manager_setup(nm_dbus_manager_get()));
++    g_assert_cmpstr(g_dbus_connection_get_guid(NM_MAIN_DBUS_CONNECTION_GET),
++                    ==,
++                    g_dbus_connection_get_guid(mock));
++
++    info = g_dbus_node_info_new_for_xml(xml, &error);
++    g_assert_no_error(error);
++    g_dbus_connection_register_object(mock, NM_WPAS_DBUS_PATH, info->interfaces[0],
++                                      &vtable, &removed, NULL, &error);
++    g_assert_no_error(error);
++    for (i = 0; i < G_N_ELEMENTS(paths); i++) {
++        g_dbus_connection_register_object(mock, paths[i], info->interfaces[1],
++                                          &vtable, NULL, NULL, &error);
++        g_assert_no_error(error);
++        g_dbus_connection_register_object(mock, paths[i], info->interfaces[2],
++                                          &vtable, NULL, NULL, &error);
++        g_assert_no_error(error);
++    }
++    g_dbus_node_info_unref(info);
++
++    reply = g_dbus_connection_call_sync(mock,
++                                        "org.freedesktop.DBus",
++                                        "/org/freedesktop/DBus",
++                                        "org.freedesktop.DBus",
++                                        "RequestName",
++                                        g_variant_new("(su)", NM_WPAS_DBUS_SERVICE, 0u),
++                                        G_VARIANT_TYPE("(u)"),
++                                        G_DBUS_CALL_FLAGS_NONE,
++                                        5000,
++                                        NULL,
++                                        &error);
++    g_assert_no_error(error);
++    g_assert_nonnull(reply);
++    manager = nm_supplicant_manager_get();
++    nmtst_main_context_iterate_until_assert(
++        NULL,
++        5000,
++        NM_SUPPL_CAP_MASK_GET(nm_supplicant_manager_get_global_capabilities(manager),
++                              NM_SUPPL_CAP_TYPE_P2P) == NM_TERNARY_TRUE);
++
++    mgmt = nm_supplicant_manager_create_interface_from_path(manager, MGMT);
++    nmtst_main_context_iterate_until_assert(
++        NULL, 5000, nm_supplicant_interface_get_state(mgmt) == NM_SUPPLICANT_INTERFACE_STATE_DISCONNECTED);
++
++    handler = g_signal_connect(mgmt, NM_SUPPLICANT_INTERFACE_GROUP_STARTED,
++                               G_CALLBACK(group_started), &claimed);
++    emit_group(mock, "GroupStarted", CLAIMED);
++    nmtst_main_context_iterate_until_assert(
++        NULL, 5000, claimed && nm_supplicant_interface_get_state(claimed)
++                                   == NM_SUPPLICANT_INTERFACE_STATE_DISCONNECTED);
++    g_assert_cmpuint(removed, ==, 0);
++    g_clear_object(&claimed);
++    nmtst_main_context_iterate_until_assert(NULL, 5000, removed == 1);
++
++    g_signal_handler_disconnect(mgmt, handler);
++    g_signal_connect(mgmt, NM_SUPPLICANT_INTERFACE_GROUP_FINISHED,
++                     G_CALLBACK(group_finished), &finished);
++    emit_group(mock, "GroupStarted", EXTERNAL);
++    emit_group(mock, "GroupFinished", EXTERNAL);
++    nmtst_main_context_iterate_until_assert(NULL, 5000, finished);
++
++    /* The management removal follows any group removal on the same connection. */
++    g_object_unref(mgmt);
++    nmtst_main_context_iterate_until_assert(NULL, 5000, removed == 2);
++    g_dbus_connection_close_sync(mock, NULL, &error);
++    g_assert_no_error(error);
++    g_object_unref(mock);
++    g_test_dbus_down(bus);
++    g_object_unref(bus);
++}
++
++NMTST_DEFINE();
++
++int
++main(int argc, char **argv)
++{
++    nmtst_init_assert_logging(&argc, &argv, "INFO", "DEFAULT");
++    g_test_add_func("/supplicant/p2p/group-lifetime", test_group_lifetime);
++    return g_test_run();
++}
